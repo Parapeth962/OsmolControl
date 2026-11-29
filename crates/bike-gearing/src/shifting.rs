@@ -1,8 +1,20 @@
-//! Virtual shifting: turn the app's road simulation and the rider's cadence into a trainer power
-//! target for the selected gear. Pure; the caller supplies time steps.
+//! Virtual shifting: turn the app's road simulation into what the trainer needs for the selected
+//! gear. Two ways, as in BikeControl:
+//! - [`VirtualShifter::trainer_simulation`] (default): a road for the trainer's own simulation,
+//!   with the grade and air resistance scaled by the gear. The trainer's brake follows the
+//!   flywheel speed by itself, so a shift is felt as soon as the trainer takes one command.
+//! - [`VirtualShifter::update`]: a power target (ERG) for trainers that refuse simulation. The
+//!   trainer's ERG loop then ramps to the new power, which takes noticeably longer.
+//!
+//! Pure; the caller supplies time steps.
 use crate::{Drivetrain, Gear};
 
 const G: f64 = 9.80665;
+/// Gear ratio the rider's real chain is assumed to sit in on the trainer (34x17), as in
+/// BikeControl. The trainer measures speed through this real ratio.
+pub const DEFAULT_REAL_RATIO: f64 = 2.0;
+/// Largest wind resistance coefficient FTMS can carry (uint8, 0.01 kg/m).
+const MAX_CW: f64 = 2.55;
 /// Largest change of the power target per second, so cadence spikes ramp smoothly. Shifts are
 /// not limited: the new gear's power applies at once.
 const MAX_SLEW_W_PER_S: f64 = 250.0;
@@ -31,6 +43,40 @@ impl Simulation {
         })
     }
 
+    /// The full control-point command, rounded and clamped to the FTMS field ranges.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to the field range first"
+    )]
+    pub fn to_ftms(&self) -> [u8; 7] {
+        let i16_field = |v: f64| v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        let u8_field = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+        let [w0, w1] = i16_field(self.wind_mps * 1000.0).to_le_bytes();
+        let [g0, g1] = i16_field(self.grade_percent * 100.0).to_le_bytes();
+        [
+            0x11,
+            w0,
+            w1,
+            g0,
+            g1,
+            u8_field(self.crr * 10_000.0),
+            u8_field(self.cw * 100.0),
+        ]
+    }
+
+    /// Climbing plus rolling force per unit of weight (m·g) on this grade.
+    fn slope_factor(grade_percent: f64, crr: f64) -> f64 {
+        let theta = (grade_percent / 100.0).atan();
+        theta.sin() + crr * theta.cos()
+    }
+
+    /// The grade whose climbing plus rolling force per unit of weight is `factor`.
+    fn grade_for(factor: f64, crr: f64) -> f64 {
+        let norm = crr.hypot(1.0);
+        let theta = (factor / norm).clamp(-1.0, 1.0).asin() - crr.atan();
+        theta.tan() * 100.0
+    }
+
     /// Power needed to hold `speed_mps` on this road with total mass `mass_kg`. Never negative:
     /// descending is free-wheeling, the trainer cannot push the rider.
     pub fn power_w(&self, speed_mps: f64, mass_kg: f64) -> f64 {
@@ -53,6 +99,8 @@ pub struct VirtualShifter {
     /// Multiplier for the app's grade; apps may send a fraction of the road grade (trainer
     /// difficulty), 2.0 restores the full grade from a 50 % setting.
     grade_scale: f64,
+    /// Ratio of the real chain on the trainer (chainring / cog).
+    real_ratio: f64,
     simulation: Option<Simulation>,
     target_w: Option<f64>,
 }
@@ -67,6 +115,7 @@ impl VirtualShifter {
             index,
             mass_kg,
             grade_scale: 1.0,
+            real_ratio: DEFAULT_REAL_RATIO,
             simulation: None,
             target_w: None,
         }
@@ -74,6 +123,14 @@ impl VirtualShifter {
 
     pub fn with_grade_scale(mut self, grade_scale: f64) -> Self {
         self.grade_scale = grade_scale;
+        self
+    }
+
+    /// Where the real chain sits on the trainer; out-of-range values keep the default.
+    pub fn with_real_ratio(mut self, real_ratio: f64) -> Self {
+        if real_ratio.is_finite() && (0.5..=6.0).contains(&real_ratio) {
+            self.real_ratio = real_ratio;
+        }
         self
     }
 
@@ -121,6 +178,34 @@ impl VirtualShifter {
 
     pub fn virtual_speed_kmh(&self, cadence_rpm: f64) -> f64 {
         self.drivetrain.speed_kmh(&self.gear(), cadence_rpm)
+    }
+
+    /// The road to send to the trainer for the current gear, or `None` without a road.
+    ///
+    /// The trainer applies its simulation to the speed it measures through the real chain, so
+    /// the pedal force of the virtual gear needs the road's force scaled by
+    /// `q = virtual ratio / real ratio` at a speed `q` times lower. Grade and rolling scale by
+    /// `q`, air resistance by `q³`, wind by `1/q`; none of that depends on cadence, so one
+    /// command per shift or road change is enough. Only when the scaled air coefficient exceeds
+    /// what FTMS can carry is the rest added to the grade at the current `cadence_rpm`.
+    pub fn trainer_simulation(&self, cadence_rpm: Option<f64>) -> Option<Simulation> {
+        let road = self.simulation?;
+        let q = self.gear().ratio / self.real_ratio;
+        let wind_mps = road.wind_mps / q;
+        let wanted_cw = road.cw * q.powi(3);
+        let cw = wanted_cw.min(MAX_CW);
+        let mut factor = q * Simulation::slope_factor(road.grade_percent, road.crr);
+        if wanted_cw > cw {
+            let real_mps = self.virtual_speed_kmh(cadence_rpm.unwrap_or(0.0).max(0.0)) / 3.6 / q;
+            let air = real_mps + wind_mps;
+            factor += 0.5 * (wanted_cw - cw) * air * air.abs() / (self.mass_kg * G);
+        }
+        Some(Simulation {
+            wind_mps,
+            grade_percent: Simulation::grade_for(factor, road.crr),
+            crr: road.crr,
+            cw,
+        })
     }
 
     /// Next power target after `dt_s` seconds, or `None` without a road simulation.
@@ -244,6 +329,114 @@ mod tests {
         assert_eq!(stopped, 0.0);
         s.clear_simulation();
         assert_eq!(s.update(Some(90.0), 1.0), None);
+    }
+
+    /// Force at the trainer's wheel for `road` at `speed_mps`, as the trainer computes it.
+    fn force(road: &Simulation, speed_mps: f64, mass_kg: f64) -> f64 {
+        let air = speed_mps + road.wind_mps;
+        mass_kg * G * Simulation::slope_factor(road.grade_percent, road.crr)
+            + 0.5 * road.cw * air * air.abs()
+    }
+
+    #[test]
+    fn trainer_road_reproduces_the_virtual_gear() {
+        let mut s = shifter();
+        assert_eq!(s.trainer_simulation(Some(90.0)), None, "no road yet");
+        let road = Simulation {
+            wind_mps: 1.0,
+            grade_percent: 4.0,
+            ..flat()
+        };
+        s.set_simulation(road);
+        while s.shift(false) {}
+        // Gear 1 (34x28) is below the real 2.0 ratio, so it gets easier than the road.
+        let easy = s
+            .trainer_simulation(Some(90.0))
+            .unwrap_or_else(|| panic!("road"));
+        assert!(easy.grade_percent < 4.0, "{easy:?}");
+        for _ in 0..8 {
+            assert!(s.shift(true));
+        }
+        let q = s.gear().ratio / DEFAULT_REAL_RATIO;
+        assert!(
+            q.powi(3) * 0.51 <= MAX_CW,
+            "this gear must not hit the cw limit"
+        );
+        let t = s.trainer_simulation(None).unwrap_or_else(|| panic!("road"));
+        assert_eq!(
+            t,
+            s.trainer_simulation(Some(60.0))
+                .unwrap_or_else(|| panic!("road"))
+        );
+        // Same pedal force: the trainer's wheel force at the real speed is q times the road's
+        // force at the virtual speed, at any speed.
+        for virtual_mps in [3.0, 8.0, 12.0] {
+            let real_mps = virtual_mps / q;
+            let wanted = q * force(&road, virtual_mps, 84.0);
+            let got = force(&t, real_mps, 84.0);
+            assert!(
+                (got - wanted).abs() < 1e-6 * wanted.abs(),
+                "{got} vs {wanted}"
+            );
+        }
+        // Each harder gear is a steeper road for the trainer.
+        let mut last = t.grade_percent;
+        while s.shift(true) {
+            let g = s
+                .trainer_simulation(Some(90.0))
+                .unwrap_or_else(|| panic!("road"));
+            assert!(g.grade_percent > last, "{g:?}");
+            last = g.grade_percent;
+        }
+    }
+
+    #[test]
+    fn cw_beyond_ftms_range_moves_into_the_grade() {
+        let mut s = shifter();
+        s.set_simulation(flat());
+        while s.shift(true) {}
+        let q = s.gear().ratio / DEFAULT_REAL_RATIO;
+        let t = s
+            .trainer_simulation(Some(90.0))
+            .unwrap_or_else(|| panic!("road"));
+        assert!((t.cw - MAX_CW).abs() < 1e-12);
+        let virtual_mps = s.virtual_speed_kmh(90.0) / 3.6;
+        let wanted = q * force(&flat(), virtual_mps, 84.0);
+        let got = force(&t, virtual_mps / q, 84.0);
+        assert!((got - wanted).abs() < 1e-6 * wanted, "{got} vs {wanted}");
+    }
+
+    #[test]
+    fn real_chain_ratio_changes_the_scale_and_rejects_nonsense() {
+        let mut road = shifter();
+        road.set_simulation(flat());
+        let mut big = shifter().with_real_ratio(4.0);
+        big.set_simulation(flat());
+        let default = road
+            .trainer_simulation(None)
+            .unwrap_or_else(|| panic!("road"));
+        let on_big = big
+            .trainer_simulation(None)
+            .unwrap_or_else(|| panic!("road"));
+        assert!(on_big.grade_percent < default.grade_percent);
+        let mut odd = shifter().with_real_ratio(f64::NAN).with_real_ratio(0.0);
+        odd.set_simulation(flat());
+        assert_eq!(odd.trainer_simulation(None), Some(default));
+    }
+
+    #[test]
+    fn ftms_encoding_round_trips() {
+        let s = Simulation::from_ftms(&[0x11, 0x10, 0x00, 0xb3, 0, 0x35, 0x33])
+            .unwrap_or_else(|| panic!("parse"));
+        assert_eq!(s.to_ftms(), [0x11, 0x10, 0x00, 0xb3, 0, 0x35, 0x33]);
+        let steep = Simulation {
+            grade_percent: -400.0,
+            cw: 9.0,
+            ..s
+        };
+        let bytes = steep.to_ftms();
+        assert_eq!(i16::from_le_bytes([bytes[3], bytes[4]]), -32768);
+        assert_eq!(bytes[6], 255);
     }
 
     #[test]

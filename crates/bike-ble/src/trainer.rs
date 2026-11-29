@@ -16,7 +16,8 @@ use uuid::Uuid;
 const FTMS: u16 = 0x1826;
 const CYCLING_POWER: u16 = 0x1818;
 const CONTROL_POINT: u16 = 0x2ad9;
-/// Minimum spacing between control writes (at most 4 per second).
+/// Minimum spacing between control writes (at most 4 per second). A write after a quiet spell
+/// goes out at once rather than on a fixed beat, so a shift never waits for the next slot.
 const WRITE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A characteristic of the real trainer, mirrored to the virtual one.
@@ -218,7 +219,7 @@ async fn session(
     }
     tracing::info!("trainer connected");
     let _ = connected.send(true);
-    let mut pace = tokio::time::interval(WRITE_INTERVAL);
+    let mut next_write = tokio::time::Instant::now();
     let mut health = tokio::time::interval(crate::HEALTH_INTERVAL);
     loop {
         tokio::select! {
@@ -233,10 +234,11 @@ async fn session(
                     tracing::warn!("trainer command queue full; command dropped");
                 }
             }
-            _ = pace.tick(), if !queue.is_empty() => {
+            () = tokio::time::sleep_until(next_write), if !queue.is_empty() => {
                 if let Some(c) = queue.pop() {
                     bounded("control write", p.write(&control_point, &c, WriteType::WithResponse)).await?;
                     control.record(&c);
+                    next_write = tokio::time::Instant::now() + WRITE_INTERVAL;
                 }
             }
             _ = health.tick() => {

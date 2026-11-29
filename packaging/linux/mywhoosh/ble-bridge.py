@@ -263,6 +263,8 @@ class DirCon:
     def __init__(self, host, port, on_value, on_closed):
         self.sock = socket.create_connection((host, port), timeout=TIMEOUT)
         self.sock.settimeout(None)
+        # Small frames at once: Nagle's algorithm would hold a write behind the last one.
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.on_value = on_value
         self.on_closed = on_closed
         self.lock = threading.Lock()
@@ -568,6 +570,7 @@ def main():
             + ("" if args.dircon == "auto" else f" at {args.dircon}"))
         while True:
             conn, _ = server.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             log("MyWhoosh connected")
             Session(conn, None, args.name, True, lambda: resolve(args.dircon)).run()
             log("MyWhoosh disconnected")
@@ -581,6 +584,7 @@ def main():
         + (" (one shared session)" if shared else ""))
     while True:
         conn, _ = server.accept()
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         log("MyWhoosh connected")
         Session(conn, (host, port), name, shared).run()
         log("MyWhoosh disconnected")
