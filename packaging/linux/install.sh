@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # OsmolControl + MyWhoosh for Linux: the one script to run.
 #
-#   ./install.sh            asks which MyWhoosh to install, then does everything
-#   ./install.sh --hd       MyWhoosh HD without asking
-#   ./install.sh --standard MyWhoosh without asking
+#   ./install.sh            installs everything; asks nothing
+#   ./install.sh --hd       MyWhoosh HD instead (nicer graphics, needs a strong graphics card)
+#
+# There is nothing to choose about the trainer either: each start of MyWhoosh picks the
+# connection by itself (a trainer on the network, else OsmolControl over Bluetooth).
 #
 # It installs the few system packages it needs (apt, dnf or pacman; asks for your password once),
 # installs OsmolControl, downloads MyWhoosh and prepares it to ride with OsmolControl. Run it as
@@ -17,7 +19,6 @@ OSMOL="$HOME/.local/bin/osmolcontrol"
 bold() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 say() { printf '  %s\n' "$*"; }
 die() { printf '\n\033[31mProblem: %s\033[0m\n' "$*" >&2; exit 1; }
-ask() { local answer; read -r -p "  $1 " answer </dev/tty; echo "$answer"; }
 
 [[ $EUID -ne 0 ]] || die "run this as your normal user, without sudo (it asks for the password itself)"
 [[ "$(uname -m)" == x86_64 ]] || die "only 64-bit PCs (x86_64) are supported"
@@ -49,15 +50,7 @@ if [[ -z "$edition" && ${#updating[@]} -gt 0 ]]; then
     edition="${updating[0]}"
     say "Found an installed MyWhoosh: updating OsmolControl and keeping the game."
 fi
-if [[ -z "$edition" ]]; then
-    bold "Which MyWhoosh do you want?"
-    say "1) MyWhoosh      - recommended, runs on most PCs (download about 4 GB)"
-    say "2) MyWhoosh HD   - nicer graphics, needs a strong graphics card (about 15 GB)"
-    case "$(ask "Type 1 or 2 and press Enter [1]:")" in
-        2) edition=hd ;;
-        *) edition=standard ;;
-    esac
-fi
+[[ -n "$edition" ]] || edition=standard
 need_gb=8
 [[ "$edition" == hd ]] && need_gb=20
 installed "$edition" && need_gb=1
@@ -140,9 +133,9 @@ done
 if installed "$edition"; then
     say "MyWhoosh is already installed and updates itself when it starts."
 else
-    flags=(--dircon)
+    flags=()
     [[ "$edition" == hd ]] && flags+=(--hd)
-    "$HERE/mywhoosh/mywhoosh.sh" install "${flags[@]}"
+    "$HERE/mywhoosh/mywhoosh.sh" install ${flags[@]+"${flags[@]}"}
 fi
 if pgrep -x osmolcontrol >/dev/null; then
     say "OsmolControl is running: close it and start it again to use the new version."
@@ -151,14 +144,16 @@ fi
 title="MyWhoosh"
 [[ "$edition" == hd ]] && title="MyWhoosh HD"
 bold "Done!"
+root="$(root_of "$edition")"
 cat <<EOF
   How to ride:
-   1. Switch on the trainer and the controller. Put the chain on the BIG front chainring.
+   1. Switch on the trainer (pedal a few strokes) and the controller.
    2. Start "$title" from the desktop or the application menu.
-      OsmolControl opens by itself; press "Start ride" in it.
-   3. In MyWhoosh: Device Connection -> BLE -> Power Source -> OsmolControl.
-      Turn off Virtual Shifting in MyWhoosh's settings. Shift with your controller.
+   3. In MyWhoosh: Device Connection -> BLE -> Power Source -> the name you see there:
+      - a trainer on your network (Wi-Fi or cable) appears under its own name;
+      - otherwise OsmolControl opens by itself: press "Start ride" in it and choose
+        OsmolControl. Turn off Virtual Shifting in MyWhoosh and ride the big chainring.
 
   MyWhoosh updates itself: when a new version is out, the next start downloads it first.
-  Something wrong? Run:  ~/Games/$( [[ "$edition" == hd ]] && echo mywhoosh-hd-linux || echo mywhoosh-linux )/bin/mywhoosh.sh doctor
+  Something wrong? Run:  $root/bin/mywhoosh.sh doctor
 EOF

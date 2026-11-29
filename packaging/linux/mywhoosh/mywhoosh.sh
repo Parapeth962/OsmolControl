@@ -4,21 +4,25 @@
 # OsmolControl as a Bluetooth trainer through ble-bridge.py and never touches the adapter.
 # Most people should run ../install.sh, which installs system packages and asks questions.
 #
-#   mywhoosh.sh install [--hd] [--dircon[=HOST:PORT]] [--from <dir|msix>]
+#   mywhoosh.sh install [--hd] [--from <dir|msix>]
 #                                                    Proton, umu, game, shim, prefix, shortcuts
 #   mywhoosh.sh run                                  update if needed, start OsmolControl+MyWhoosh
 #   mywhoosh.sh update                               install a newer MyWhoosh if there is one
+#   mywhoosh.sh trainer [auto|network|HOST[:PORT]|this-pc|bluetooth]
+#                                                    show the connection, or pin one (rarely needed)
 #   mywhoosh.sh doctor                               check the installation
 #   mywhoosh.sh reset-prefix                         recreate the prefix, keep the game files
 #   mywhoosh.sh uninstall                            remove the installation and its shortcuts
 # --hd selects MyWhoosh HD; the installed copy in <root>/bin remembers its edition.
 #
-# Bluetooth modes (remembered in <root>/bluetooth):
-#   direct  MyWhoosh scans and pairs trainers, sensors and controllers itself through BlueZ
-#           (the shim's blehelper.py). The default.
-#   dircon  A DirCon virtual trainer on this PC (OsmolControl, qdomyos-zwift, ...) owns the
-#           hardware; ble-bridge.py shows it to MyWhoosh as one Bluetooth device. OsmolControl,
-#           if installed in ~/.local/bin, is started with the game.
+# How MyWhoosh reaches the trainer is chosen at every start, nothing to set up (pick_connection):
+#   1. a trainer on the network (Wi-Fi or cable, any brand that speaks DirCon), found by
+#      ble-bridge.py and shown to MyWhoosh as a Bluetooth device under its own name;
+#   2. else a DirCon virtual trainer on this PC: OsmolControl, if installed in ~/.local/bin, is
+#      started with the game and owns the trainer and controller over BlueZ; ble-bridge.py
+#      shows it to MyWhoosh;
+#   3. else MyWhoosh's own Bluetooth (the shim's blehelper.py through BlueZ).
+# "mywhoosh.sh trainer" can pin one of these in <root>/bluetooth for special setups.
 #
 # Why not LAN: MyWhoosh finds LAN (DirCon) trainers through Bonjour COM events, which wine-mono
 # does not implement; once Bonjour is installed in the prefix every start crashes in
@@ -301,12 +305,14 @@ install_shortcuts() {
 }
 
 cmd_install() {
-    local src="${MYWHOOSH_FROM:-}" mode=direct
+    local src="${MYWHOOSH_FROM:-}" mode=auto
     while (($#)); do
         case "$1" in
             --from) src="${2:-}"; shift ;;
             --hd) ;;
-            --dircon) mode=dircon ;;
+            # Overrides for special setups; most people pass none (see "trainer" below).
+            --direct) mode=direct ;;
+            --dircon) mode="dircon this-pc" ;;
             --dircon=*) mode="dircon ${1#--dircon=}" ;;
             *) die "unknown option $1" ;;
         esac
@@ -326,6 +332,7 @@ cmd_install() {
     cmd_reset_prefix
     install_shortcuts
     cmd_doctor || true
+    pairing_hint
 }
 
 cmd_reset_prefix() {
@@ -338,6 +345,38 @@ cmd_reset_prefix() {
         || die "prefix creation failed; see $LOGS"
 }
 
+# Decides how MyWhoosh reaches the trainer at this start. Sets CONN to network (TARGET is
+# HOST:PORT or auto, TRAINER_NAME its announced name), this-pc (a DirCon app on this PC, usually
+# OsmolControl) or bluetooth (MyWhoosh's own). <root>/bluetooth says "auto" unless overridden
+# with "mywhoosh.sh trainer"; a lone "dircon", written by older installers, counts as auto.
+pick_connection() {
+    local mode=auto target="" found
+    read -r mode target <"$ROOT/bluetooth" 2>/dev/null || true
+    CONN="" TARGET="" TRAINER_NAME=""
+    case "$mode:$target" in
+        direct:*) CONN=bluetooth; return ;;
+        dircon:this-pc) CONN=this-pc; return ;;
+        dircon:?*) CONN=network TARGET="$target"; return ;;
+    esac
+    found="$(python3 -I "$HERE/ble-bridge.py" --list 2>/dev/null || true)"
+    if [[ -n "$found" ]] && grep -qv '(this PC)' <<<"$found"; then
+        found="$(grep -v '(this PC)' <<<"$found" | head -n 1)"
+        CONN=network TARGET="${found%%$'\t'*}" TRAINER_NAME="${found#*$'\t'}"
+    elif [[ -n "$found" || -x "$OSMOL" ]]; then
+        CONN=this-pc
+    else
+        CONN=bluetooth
+    fi
+}
+
+describe_connection() {
+    case "$CONN" in
+        network) echo "trainer on the network${TRAINER_NAME:+: $TRAINER_NAME} ($TARGET)" ;;
+        this-pc) [[ -x "$OSMOL" ]] && echo "OsmolControl on this PC" || echo "DirCon app on this PC" ;;
+        bluetooth) echo "MyWhoosh's own Bluetooth" ;;
+    esac
+}
+
 cmd_run() {
     proton_env
     [[ -f "$EXE" ]] || die "game not installed; run: $0 install"
@@ -347,24 +386,28 @@ cmd_run() {
     mkdir -p "$LOGS"
     [[ "${MYWHOOSH_NO_UPDATE:-}" == 1 ]] || cmd_update || say "update failed; starting the installed version"
     stop_stale
-    local mode target
-    read -r mode target <"$ROOT/bluetooth" 2>/dev/null || mode=direct
+    pick_connection
     local log
     log="$LOGS/run-$(date +%Y%m%d-%H%M%S).log"
-    say "starting $TITLE $(installed_version) ($mode Bluetooth), log: $log"
-    echo "edition=$EDITION version=$(installed_version) bluetooth=$mode proton=$PROTON_NAME" >"$log"
-    if [[ "$mode" == dircon ]]; then
-        if ! pgrep -x osmolcontrol >/dev/null && [[ -x "$OSMOL" ]]; then
-            say "starting OsmolControl"
-            setsid "$OSMOL" >/dev/null 2>&1 &
-        fi
-        local name="DirCon Trainer"
-        [[ -x "$OSMOL" ]] && name="OsmolControl"
-        python3 -I "$HERE/ble-bridge.py" --name "$name" ${target:+--dircon "$target"} >>"$log" 2>&1 &
-    else
-        # System python: blehelper needs the distribution's dbus and gi modules.
-        python3 "$WINRT/blehelper.py" >>"$log" 2>&1 &
-    fi
+    say "starting $TITLE $(installed_version) with $(describe_connection), log: $log"
+    echo "edition=$EDITION version=$(installed_version) connection=$CONN $TARGET proton=$PROTON_NAME" >"$log"
+    case "$CONN" in
+        network)
+            # Shown to MyWhoosh under the trainer's own name; OsmolControl is not needed.
+            python3 -I "$HERE/ble-bridge.py" --dircon "$TARGET" ${TRAINER_NAME:+--name "$TRAINER_NAME"} \
+                >>"$log" 2>&1 & ;;
+        this-pc)
+            if ! pgrep -x osmolcontrol >/dev/null && [[ -x "$OSMOL" ]]; then
+                say "starting OsmolControl"
+                setsid "$OSMOL" >/dev/null 2>&1 &
+            fi
+            local name="DirCon Trainer"
+            [[ -x "$OSMOL" ]] && name="OsmolControl"
+            python3 -I "$HERE/ble-bridge.py" --name "$name" >>"$log" 2>&1 & ;;
+        *)
+            # System python: blehelper needs the distribution's dbus and gi modules.
+            python3 "$WINRT/blehelper.py" >>"$log" 2>&1 & ;;
+    esac
     local bridge=$!
     local status=0
     (cd "$(dirname "$EXE")" && "$UMU" "$EXE") >>"$log" 2>&1 || status=$?
@@ -387,20 +430,57 @@ cmd_doctor() {
     check "WinRT assemblies" "[[ -f '$WINRT/Windows.dll' && -f '$WINRT/MyWhooshShim.dll' ]]"
     check "no Bonjour in the prefix" "! grep -q 'Services.*Bonjour Service' '$PFX/system.reg'"
     check "Bonjour installer disabled" "! find '$GAME' -iname bonjoursdksetup.exe | grep -q ."
-    local mode=direct
-    read -r mode _ <"$ROOT/bluetooth" 2>/dev/null || true
-    if [[ "$mode" == dircon ]]; then
-        check "DirCon bridge" "[[ -f '$HERE/ble-bridge.py' ]]"
-        check "OsmolControl (optional)" "[[ -x '$OSMOL' ]]"
-    else
-        check "Bluetooth helper" "[[ -f '$WINRT/blehelper.py' ]] && python3 -c 'import dbus, gi'"
-    fi
-    check "Bluetooth service" "systemctl is-active --quiet bluetooth"
-    if [[ "$mode" == dircon ]]; then
-        check "network connection (DirCon serves on the LAN address)" \
-            "ip -4 -o addr show scope global | grep -q inet"
-    fi
+    check "DirCon bridge" "[[ -f '$HERE/ble-bridge.py' ]]"
+    pick_connection
+    say "      starting now would use: $(describe_connection)"
+    case "$CONN" in
+        network)
+            local answer
+            if answer="$(python3 -I "$HERE/ble-bridge.py" --check "$TARGET" 2>&1)"; then
+                say "ok    trainer on the network: $answer"
+            else
+                say "FAIL  trainer on the network ($TARGET): $answer"
+                say "      Switch the trainer on and pedal a few strokes; this PC must be on the same"
+                say "      network. Back to choosing by itself: $0 trainer auto"
+                ok=0
+            fi ;;
+        this-pc)
+            [[ -x "$OSMOL" ]] || say "--    OsmolControl not installed: start your own DirCon app before riding"
+            check "Bluetooth service" "systemctl is-active --quiet bluetooth" ;;
+        *)
+            check "Bluetooth helper" "[[ -f '$WINRT/blehelper.py' ]] && python3 -c 'import dbus, gi'"
+            check "Bluetooth service" "systemctl is-active --quiet bluetooth" ;;
+    esac
     [[ $ok == 1 ]]
+}
+
+pairing_hint() {
+    say "Riding: switch the trainer on (pedal a few strokes), start $TITLE, then choose"
+    say "  Device Connection -> BLE -> Power Source -> the trainer you see there. A trainer on"
+    say "  your network appears under its own name; otherwise OsmolControl opens by itself:"
+    say "  press \"Start ride\" in it and choose OsmolControl."
+}
+
+# Only for special setups: the connection is normally chosen at every start.
+cmd_trainer() {
+    local choice="${1:-}"
+    [[ -f "$ROOT/bluetooth" ]] || die "$TITLE is not installed in $ROOT"
+    case "$choice" in
+        "")
+            say "Trainers on the network:"
+            python3 -I "$HERE/ble-bridge.py" --list | sed 's/^/  /' >&2 \
+                || say "  none found (switch the trainer on and pedal; same network as this PC?)"
+            pick_connection
+            say "Starting now would use: $(describe_connection)"
+            say "Override: $0 trainer <address> | network | this-pc | bluetooth;  undo: $0 trainer auto"
+            return 0 ;;
+        auto) echo auto >"$ROOT/bluetooth" ;;
+        network) echo "dircon auto" >"$ROOT/bluetooth" ;;
+        this-pc) echo "dircon this-pc" >"$ROOT/bluetooth" ;;
+        bluetooth) echo direct >"$ROOT/bluetooth" ;;
+        *) echo "dircon $choice" >"$ROOT/bluetooth" ;;
+    esac
+    say "saved; takes effect at the next start of $TITLE"
 }
 
 cmd_uninstall() {
@@ -418,8 +498,9 @@ case "$cmd" in
     install) cmd_install "$@" ;;
     run) cmd_run ;;
     update) cmd_update ;;
+    trainer) cmd_trainer "$@" ;;
     doctor) cmd_doctor ;;
     reset-prefix) cmd_reset_prefix ;;
     uninstall) cmd_uninstall ;;
-    *) sed -n '2,13p' "$0"; exit 2 ;;
+    *) sed -n '2,15p' "$0"; exit 2 ;;
 esac

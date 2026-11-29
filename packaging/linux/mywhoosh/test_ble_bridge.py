@@ -18,7 +18,7 @@ spec.loader.exec_module(bridge)
 
 INDOOR_BIKE_DATA = "00002ad2-0000-1000-8000-00805f9b34fb"
 CONTROL_POINT = "00002ad9-0000-1000-8000-00805f9b34fb"
-HR_MEASUREMENT = "00002a37-0000-1000-8000-00805f9b34fb"
+HR_MEASUREMENT = bridge.HR_MEASUREMENT
 
 
 def frame(message_id, seq, code, body):
@@ -181,6 +181,129 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.receive(), {"ev": "connection", "addr": bridge.TRAINER,
                                           "connected": False})
         self.assertNotIn(bridge.TRAINER, self.session.links)
+
+
+class SharedSessionTest(BridgeTest):
+    """A trainer on the network: one DirCon session, whatever MyWhoosh connects."""
+
+    def setUp(self):
+        super().setUp()
+        self.session.shared = True
+
+    def test_both_devices_share_one_dircon_session(self):
+        self.assertTrue(self.session.dircon_up())
+        self.assertTrue(self.session.dircon_up())
+        self.call("connect", addr=bridge.TRAINER)
+        self.call("connect", addr=bridge.HEART_RATE)
+        self.call("disconnect", addr=bridge.HEART_RATE)
+        self.call("connect", addr=bridge.HEART_RATE)
+        self.assertTrue(self.dircon.accepted.acquire(timeout=5))
+        self.assertFalse(self.dircon.accepted.acquire(timeout=0.3), "a second DirCon session")
+        reply, _ = self.call("read", addr=bridge.TRAINER, char=INDOOR_BIKE_DATA)
+        self.assertTrue(reply["ok"], reply)
+
+    def test_heart_rate_values_go_to_the_heart_rate_device(self):
+        self.call("connect", addr=bridge.TRAINER)
+        self.call("connect", addr=bridge.HEART_RATE)
+        _, events = self.call("notify", addr=bridge.HEART_RATE, char=HR_MEASUREMENT, enable=True)
+        if not events:
+            events.append(self.receive())
+        self.assertEqual(events[0]["addr"], bridge.HEART_RATE)
+
+    def test_server_closing_reports_the_disconnect(self):
+        self.call("connect", addr=bridge.TRAINER)
+        self.call("connect", addr=bridge.HEART_RATE)
+        self.assertTrue(self.dircon.accepted.acquire(timeout=5))
+        for conn in self.dircon.clients:
+            conn.shutdown(socket.SHUT_RDWR)
+        events = {self.receive()["addr"], self.receive()["addr"]}
+        self.assertEqual(events, {bridge.TRAINER, bridge.HEART_RATE})
+        self.assertEqual(self.session.links, {})
+
+    def test_a_trainer_found_later_is_used(self):
+        self.session.dircon_address = None
+        found = []
+        self.session.locate = lambda: found[0] if found else None
+        self.assertFalse(self.session.dircon_up())
+        found.append(("Trainer 1A2B", *self.dircon.address))
+        self.session.retry_at = 0
+        self.assertTrue(self.session.dircon_up())
+        self.assertEqual(self.session.name, "OsmolControl")
+        self.session.common.close()
+        self.session.name = None
+        self.session.dircon_address = None
+        self.session.common = None
+        self.session.dircon_up()
+        self.assertEqual(self.session.name, "Trainer 1A2B")
+
+    # Single-session behaviour replaces these per-device checks.
+    test_a_closing_old_link_leaves_the_new_one_alone = None
+    test_connect_replaces_a_link_whose_server_went_away = None
+
+
+def name_bytes(name):
+    return b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0"
+
+
+class MdnsTest(unittest.TestCase):
+    SERVICE = "_acme-trainer._tcp.local"       # any brand: nothing about it is known in advance
+
+    def packet(self, *records, questions=b""):
+        return struct.pack(">6H", 0, 0x8400, 0, len(records), 0, 0) + questions + b"".join(records)
+
+    def test_answer_with_compressed_names_resolves_to_the_service(self):
+        service = name_bytes(self.SERVICE)
+        instance = bytes([12]) + b"Trainer 1A2B" + b"\xc0\x0c"   # points at the service name
+        ptr = service + struct.pack(">HHIH", 12, 1, 120, len(instance)) + instance
+        instance_at = 12 + len(service) + 10
+        srv_data = struct.pack(">HHH", 0, 0, 4321) + name_bytes("trainer-1a2b.local")
+        srv = struct.pack(">H", 0xC000 | instance_at) + struct.pack(
+            ">HHIH", 33, 0x8001, 120, len(srv_data)) + srv_data
+        a = name_bytes("trainer-1a2b.local") + struct.pack(">HHIH", 1, 0x8001, 120, 4) + bytes(
+            [192, 168, 1, 50])
+        browser = bridge.Browser()
+        browser.feed(self.packet(ptr, srv, a), "192.168.1.99")
+        self.assertIn(self.SERVICE, browser.types)
+        self.assertEqual(browser.services(), [("Trainer 1A2B", "192.168.1.50", 4321)])
+
+    def test_service_types_answer_is_remembered_and_unresolved_instances_are_listed(self):
+        types = name_bytes(bridge.SERVICE_TYPES)
+        target = name_bytes(self.SERVICE)
+        instance = name_bytes("Box." + self.SERVICE)
+        browser = bridge.Browser()
+        browser.feed(self.packet(
+            types + struct.pack(">HHIH", 12, 1, 120, len(target)) + target,
+            target + struct.pack(">HHIH", 12, 1, 120, len(instance)) + instance), "10.0.0.7")
+        self.assertIn(self.SERVICE, browser.types)
+        self.assertEqual(browser.unresolved(), ["box." + self.SERVICE])
+        self.assertEqual(browser.services(), [])      # no port announced yet: nothing to ask
+
+    def test_a_trainer_is_recognised_by_what_it_answers(self):
+        dircon = FakeDirCon()
+        try:
+            services = bridge.dircon_services(*dircon.address)
+        finally:
+            dircon.close()
+        self.assertTrue(bridge.is_trainer(services))
+        self.assertIn(bridge.HR_SERVICE, services)
+
+    def test_other_services_are_not_trainers(self):
+        other = socket.create_server(("127.0.0.1", 0))
+
+        def answer_like_a_web_server():
+            conn, _ = other.accept()
+            conn.recv(64)
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            conn.close()
+
+        threading.Thread(target=answer_like_a_web_server, daemon=True).start()
+        try:
+            self.assertFalse(bridge.is_trainer(bridge.dircon_services(*other.getsockname())))
+        finally:
+            other.close()
+
+    def test_resolve_takes_an_address_with_port(self):
+        self.assertEqual(bridge.resolve("192.168.1.50:1234"), (None, "192.168.1.50", 1234))
 
 
 if __name__ == "__main__":
