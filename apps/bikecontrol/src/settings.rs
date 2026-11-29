@@ -95,6 +95,34 @@ pub fn show(
             });
             ui.end_row();
 
+            ui.label("Chain on the trainer").on_hover_text(
+                "Where the real chain sits on the trainer's cassette while you ride with \
+                 OsmolControl gears. Leave it there and only shift virtually; every virtual gear \
+                 then feels like the real one.",
+            );
+            ui.horizontal(|ui| {
+                let (ring, cog) = &mut settings.trainer_chain;
+                ui.add(egui::DragValue::new(ring).range(20..=60).suffix(" T"));
+                ui.label("×");
+                ui.add(egui::DragValue::new(cog).range(10..=36).suffix(" T"));
+                if settings.trainer_chain != bike_session::DEFAULT_TRAINER_CHAIN
+                    && ui.small_button("Reset").clicked()
+                {
+                    settings.trainer_chain = bike_session::DEFAULT_TRAINER_CHAIN;
+                }
+            });
+            ui.end_row();
+
+            ui.label("Shifting");
+            ui.checkbox(&mut settings.power_targets, "Use power targets (ERG)")
+                .on_hover_text(
+                    "Off (recommended): each gear is a road for the trainer's own simulation, so \
+                     a shift is felt at once. On: each gear sets a power the trainer slowly \
+                     ramps to; only for trainers that handle the simulation badly. Used \
+                     automatically when the trainer refuses the simulation.",
+                );
+            ui.end_row();
+
             ui.label("Heart rate");
             ui.checkbox(&mut settings.heart_rate, "Use a heart rate strap")
                 .on_hover_text(

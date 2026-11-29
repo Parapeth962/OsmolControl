@@ -102,6 +102,9 @@ impl CustomGears {
 /// it writes over FTMS is half of the one on its screen.
 pub const MYWHOOSH_GRADE_SHARE: f64 = 0.5;
 
+/// Real chain on the trainer assumed unless set: 34x17, a 2.0 ratio, as in BikeControl.
+pub const DEFAULT_TRAINER_CHAIN: (u16, u16) = (34, 17);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -124,6 +127,12 @@ pub struct Settings {
     /// Look for a heart rate strap and pass its readings to MyWhoosh. On by default, so
     /// settings saved before this option existed keep the strap.
     pub heart_rate: bool,
+    /// Where the real chain sits on the trainer while riding with virtual shifting: chainring
+    /// and cog teeth. The trainer measures speed through this gear.
+    pub trainer_chain: (u16, u16),
+    /// Drive virtual shifting with power targets (ERG) instead of the trainer's own road
+    /// simulation. Slower to respond; for trainers that apply the simulation badly.
+    pub power_targets: bool,
 }
 
 impl Default for Settings {
@@ -139,6 +148,8 @@ impl Default for Settings {
             favorites: Vec::new(),
             controller: None,
             heart_rate: true,
+            trainer_chain: DEFAULT_TRAINER_CHAIN,
+            power_targets: false,
         }
     }
 }
@@ -154,6 +165,16 @@ impl Settings {
             }
             GearSource::Custom(c) => Ok((c.display_name().into(), c.drivetrain()?)),
         }
+    }
+
+    /// Ratio of the real chain on the trainer; the default for teeth counts of zero.
+    pub fn trainer_chain_ratio(&self) -> f64 {
+        let (ring, cog) = self.trainer_chain;
+        if ring == 0 || cog == 0 {
+            let (ring, cog) = DEFAULT_TRAINER_CHAIN;
+            return f64::from(ring) / f64::from(cog);
+        }
+        f64::from(ring) / f64::from(cog)
     }
 
     pub fn is_favorite(&self, template_id: &str) -> bool {
@@ -602,7 +623,8 @@ async fn session(
         status.send_modify(|s| s.gearing_name = Some(name));
         Some(
             VirtualShifter::new(drivetrain, settings.mass_kg)
-                .with_grade_scale(settings.difficulty_percent / 100.0 / MYWHOOSH_GRADE_SHARE),
+                .with_grade_scale(settings.difficulty_percent / 100.0 / MYWHOOSH_GRADE_SHARE)
+                .with_real_ratio(settings.trainer_chain_ratio()),
         )
     } else {
         None
@@ -768,6 +790,11 @@ async fn session(
             connected,
         ));
         let router = bridge::Router::new(snapshot.limits, shifter);
+        let router = if settings.power_targets {
+            router.with_power_targets()
+        } else {
+            router
+        };
         let channels = bridge::Channels {
             app_writes,
             from_trainer: from_trainer_rx,

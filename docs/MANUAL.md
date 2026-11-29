@@ -120,7 +120,7 @@ replaces OsmolControl and the launcher.
 - **Big number:** current gear, out of the total, with the chainring × cog and the ratio.
 - **Power, Cadence, Speed:** live from the trainer. **Grade** is the road slope you ride
   (MyWhoosh's slope × *Climb difficulty*), **Target** the power OsmolControl asks the trainer
-  for. **Mode** shows *Road* (gears active) or *ERG* (MyWhoosh's workout sets the power;
+  for (only with *Use power targets*; otherwise the trainer's own road simulation sets it). **Mode** shows *Road* (gears active) or *ERG* (MyWhoosh's workout sets the power;
   gears pause).
 - **Heart rate:** from your strap, shown when one was found.
 - **Connections:** trainer, controller (with battery), heart rate strap and MyWhoosh, green
@@ -171,6 +171,14 @@ other desktops use *Keep above others* if it hides behind a fullscreen game.
   grade. MyWhoosh only passes half of its grade on to the trainer; OsmolControl undoes that, so
   **Real road 100 %** rides the grade shown in MyWhoosh. Drag the slider or pick a preset:
   Recovery 25 %, Easy 50 %, Moderate 75 %, Real road 100 %, Hard 125 %, Brutal 150 %.
+- **Chain on the trainer:** where your real chain sits on the trainer's cassette, chainring ×
+  cog (34 × 17 unless you change it). Leave the chain there and only shift virtually. Every
+  virtual gear is sent to the trainer as a road for its own simulation, scaled from this gear,
+  so a shift is felt as soon as the trainer gets one command. A chain set here that differs
+  from the real one makes all gears lighter or heavier.
+- **Shifting:** *Use power targets (ERG)* is off by default. On, each gear sets a power target
+  instead, which the trainer ramps to more slowly (about a second or more). OsmolControl
+  switches to it by itself when the trainer refuses the road simulation, and says so in the Log.
 - **Heart rate:** *Use a heart rate strap* (on by default). Turn it off to skip the strap search
   when you ride without one; the ride then starts a few seconds sooner.
 - **Network address:** leave on *Automatic* unless your computer has several networks.
@@ -213,8 +221,9 @@ Shifting works on the whole list from easiest to hardest gear; there is no front
 logic, so a 2×11 setup is simply 22 gears in order.
 
 Tips:
-- **Ride on the big chainring** of your real bike (one fixed cog on the trainer). On the small
-  chainring the trainer's flywheel spins slowly and may not reach the resistance of hard gears.
+- **Leave the real chain in one gear** and set it under *Settings → Chain on the trainer*. On a
+  very small real gear the trainer's flywheel spins slowly and may not reach the resistance of
+  hard gears.
 - If the tooth counts of a template differ from your bike, use **Custom setup**.
 
 ## 7. Shift controllers

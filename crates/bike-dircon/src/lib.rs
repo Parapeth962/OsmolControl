@@ -68,6 +68,8 @@ async fn client(
 ) -> Result<()> {
     let peer = socket.peer_addr().ok();
     tracing::info!(?peer, "DirCon client connected");
+    // Small frames go out at once; Nagle's algorithm would hold a reply behind a notification.
+    socket.set_nodelay(true)?;
     let mut decoder = codec::Decoder::default();
     let mut subscriptions = HashSet::new();
     let mut bytes = [0u8; 1024];
