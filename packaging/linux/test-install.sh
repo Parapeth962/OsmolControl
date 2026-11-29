@@ -58,11 +58,15 @@ installed_hd() {
 # Fresh install with the edition given: OsmolControl, icon, then the game.
 run fresh 0 --standard
 expect fresh "$WORK/home-fresh/.local/bin/osmolcontrol"
-calls fresh "install --dircon"
+calls fresh "install"
 says fresh "Done!"
 
 run fresh-hd 0 --hd
-calls fresh-hd "install --dircon --hd"
+calls fresh-hd "install --hd"
+
+# No questions: without an edition, MyWhoosh is installed.
+run no-questions 0
+calls no-questions "install"
 
 # Rerun with MyWhoosh HD installed: no question, no second game, launcher refreshed.
 installed_hd update
@@ -82,7 +86,7 @@ calls update-hd ""
 # Asking for the other edition installs it next to the existing one.
 installed_hd second
 run second 0 --standard
-calls second "install --dircon"
+calls second "install"
 
 # Bad input stops before anything is installed.
 run bad-option 1 --foo

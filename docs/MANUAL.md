@@ -67,8 +67,10 @@ packaging/linux/install.sh
 ```
 
 It works with apt, dnf and pacman, asks for your password once to install system packages,
-builds OsmolControl, asks whether you want MyWhoosh or MyWhoosh HD, and installs MyWhoosh under
-Proton on the same PC, with desktop and menu shortcuts and automatic game updates. Linux users who only want MyWhoosh can use the standalone installer at
+builds OsmolControl and installs MyWhoosh under Proton on the same PC, with desktop and menu
+shortcuts and automatic game updates. It asks nothing (`--hd` installs MyWhoosh HD instead).
+How MyWhoosh reaches the trainer is chosen at every start: a trainer on your network if there is
+one, otherwise OsmolControl. Linux users who only want MyWhoosh can use the standalone installer at
 [mywhoosh-linux-installer](https://github.com/Parapeth962/mywhoosh-linux-installer).
 
 ### Updating
